@@ -35,6 +35,9 @@ parser.add_argument('--duration',              type=int, default=0,  help='The d
 
 parser.add_argument('--evalCol',               dest='evalCol', action='store_true', help='Evaluate on Columbia dataset')
 parser.add_argument('--colSavePath',           type=str, default="/colDataPath",  help='Path for inputs, tmps and outputs')
+parser.add_argument('--evalCustom',            dest='evalCustom', action='store_true', help='Evaluate on Custom dataset')
+parser.add_argument('--customLabelPath',       type=str, default="labels",  help='Path for custom labels folder containing .txt files')
+parser.add_argument('--generateTemplate',      dest='generateTemplate', action='store_true', help='Generate label templates from tracked faces')
 
 args = parser.parse_args()
 
@@ -344,6 +347,96 @@ def evaluate_col_ASD(tracks, scores, args):
 			print("%s, ACC:%.2f, F1:%.2f"%(i, 100 * ACC, 100 * F1))
 	print("Average F1:%.2f"%(100 * (F1s / 5)))	  
 
+def evaluate_custom_ASD(tracks, scores, args):
+	txtPath = os.path.join(args.customLabelPath, '*.txt') # Load labels
+	predictionSet = {}
+	dictGT = {}
+	txtFiles = glob.glob("%s"%txtPath)
+	if len(txtFiles) == 0:
+		print("No label files found in %s!" % txtPath)
+		return
+	names = []
+	for file in txtFiles:
+		lines = open(file).read().splitlines()
+		idName = file.split('/')[-1][:-4]
+		names.append(idName)
+		predictionSet[idName] = [[],[]]
+		for line in lines:
+			data = line.split('\t')
+			# Assume frame indices match 25fps video
+			frame = int(data[0])
+			x1 = int(data[1])
+			y1 = int(data[2])
+			x2 = int(data[1]) + int(data[3])
+			y2 = int(data[2]) + int(data[3])
+			gt = int(data[4])
+			if frame in dictGT:
+				dictGT[frame].append([x1,y1,x2,y2,gt,idName])
+			else:
+				dictGT[frame] = [[x1,y1,x2,y2,gt,idName]]	
+	flist = glob.glob(os.path.join(args.pyframesPath, '*.jpg')) # Load files
+	flist.sort()
+	faces = [[] for i in range(len(flist))]
+	for tidx, track in enumerate(tracks):
+		score = scores[tidx]				
+		for fidx, frame in enumerate(track['track']['frame'].tolist()):
+			s = numpy.mean(score[max(fidx - 2, 0): min(fidx + 3, len(score) - 1)]) # average smoothing
+			faces[frame].append({'track':tidx, 'score':float(s),'s':track['proc_track']['s'][fidx], 'x':track['proc_track']['x'][fidx], 'y':track['proc_track']['y'][fidx]})
+	for fidx, fname in tqdm.tqdm(enumerate(flist), total = len(flist)):
+		if fidx in dictGT: # This frame has label
+			for gtThisFrame in dictGT[fidx]: # What this label is ?
+				faceGT = gtThisFrame[0:4]
+				labelGT = gtThisFrame[4]
+				idGT = gtThisFrame[5]
+				ious = []
+				for face in faces[fidx]: # Find the right face in my result
+					faceLocation = [int(face['x']-face['s']), int(face['y']-face['s']), int(face['x']+face['s']), int(face['y']+face['s'])]
+					iou = bb_intersection_over_union(faceLocation, faceGT, evalCol = False)
+					if iou > 0.5:
+						ious.append([iou, round(face['score'],2)])
+				if len(ious) > 0: # Find my result
+					ious.sort()
+					labelPredict = ious[-1][1]
+				else:					
+					labelPredict = 0
+				predictionSet[idGT][0].append(labelPredict)
+				predictionSet[idGT][1].append(labelGT)
+	names.sort()
+	F1s = 0
+	valid_names = 0
+	for i in names:
+		if len(predictionSet[i][0]) == 0:
+			continue
+		scores_arr = numpy.array(predictionSet[i][0])
+		labels_arr = numpy.array(predictionSet[i][1])
+		scores_arr = numpy.int64(scores_arr > 0)
+		F1 = f1_score(labels_arr, scores_arr)
+		ACC = accuracy_score(labels_arr, scores_arr)
+		F1s += F1
+		valid_names += 1
+		print("%s, ACC:%.2f, F1:%.2f"%(i, 100 * ACC, 100 * F1))
+	if valid_names > 0:
+		print("Average F1:%.2f"%(100 * (F1s / valid_names)))
+
+def generate_label_template(tracks, args):
+	out_dir = os.path.join(args.savePath, 'label_templates')
+	os.makedirs(out_dir, exist_ok=True)
+	for tidx, track in enumerate(tracks):
+		with open(os.path.join(out_dir, 'track_%04d.txt' % tidx), 'w') as f:
+			frames = track['track']['frame'].tolist()
+			xs = track['proc_track']['x']
+			ys = track['proc_track']['y']
+			ss = track['proc_track']['s']
+			for fidx, frame in enumerate(frames):
+				s = ss[fidx]
+				x = xs[fidx]
+				y = ys[fidx]
+				x1 = int(x - s)
+				y1 = int(y - s)
+				size = int(s * 2)
+				f.write("%d\t%d\t%d\t%d\t0\n" % (frame, x1, y1, size))
+	print("Label templates generated in %s" % out_dir)
+
 # Main function
 def main():
 	# This preprocesstion is modified based on this [repository](https://github.com/joonson/syncnet_python).
@@ -376,74 +469,94 @@ def main():
 	args.pyframesPath = os.path.join(args.savePath, 'pyframes')
 	args.pyworkPath = os.path.join(args.savePath, 'pywork')
 	args.pycropPath = os.path.join(args.savePath, 'pycrop')
-	if os.path.exists(args.savePath):
-		rmtree(args.savePath)
-	os.makedirs(args.pyaviPath, exist_ok = True) # The path for the input video, input audio, output video
-	os.makedirs(args.pyframesPath, exist_ok = True) # Save all the video frames
-	os.makedirs(args.pyworkPath, exist_ok = True) # Save the results in this process by the pckl method
-	os.makedirs(args.pycropPath, exist_ok = True) # Save the detected face clips (audio+video) in this process
-
-	# Extract video
-	args.videoFilePath = os.path.join(args.pyaviPath, 'video.avi')
-	# If duration did not set, extract the whole video, otherwise extract the video from 'args.start' to 'args.start + args.duration'
-	if args.duration == 0:
-		command = ("ffmpeg -y -i %s -qscale:v 2 -threads %d -async 1 -r 25 %s -loglevel panic" % \
-			(args.videoPath, args.nDataLoaderThread, args.videoFilePath))
-	else:
-		command = ("ffmpeg -y -i %s -qscale:v 2 -threads %d -ss %.3f -to %.3f -async 1 -r 25 %s -loglevel panic" % \
-			(args.videoPath, args.nDataLoaderThread, args.start, args.start + args.duration, args.videoFilePath))
-	subprocess.call(command, shell=True, stdout=None)
-	sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S") + " Extract the video and save in %s \r\n" %(args.videoFilePath))
 	
-	# Extract audio
-	args.audioFilePath = os.path.join(args.pyaviPath, 'audio.wav')
-	command = ("ffmpeg -y -i %s -qscale:a 0 -ac 1 -vn -threads %d -ar 16000 %s -loglevel panic" % \
-		(args.videoFilePath, args.nDataLoaderThread, args.audioFilePath))
-	subprocess.call(command, shell=True, stdout=None)
-	sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S") + " Extract the audio and save in %s \r\n" %(args.audioFilePath))
+	tracks_cache = os.path.join(args.pyworkPath, 'tracks.pckl')
+	if os.path.exists(tracks_cache):
+		sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S") + " Cached tracks found! Skipping extraction and tracking...\r\n")
+		with open(tracks_cache, 'rb') as fil:
+			vidTracks = pickle.load(fil)
+	else:
+		if os.path.exists(args.savePath):
+			rmtree(args.savePath)
+		os.makedirs(args.pyaviPath, exist_ok = True) # The path for the input video, input audio, output video
+		os.makedirs(args.pyframesPath, exist_ok = True) # Save all the video frames
+		os.makedirs(args.pyworkPath, exist_ok = True) # Save the results in this process by the pckl method
+		os.makedirs(args.pycropPath, exist_ok = True) # Save the detected face clips (audio+video) in this process
 
-	# Extract the video frames
-	command = ("ffmpeg -y -i %s -qscale:v 2 -threads %d -f image2 %s -loglevel panic" % \
-		(args.videoFilePath, args.nDataLoaderThread, os.path.join(args.pyframesPath, '%06d.jpg'))) 
-	subprocess.call(command, shell=True, stdout=None)
-	sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S") + " Extract the frames and save in %s \r\n" %(args.pyframesPath))
+		# Extract video
+		args.videoFilePath = os.path.join(args.pyaviPath, 'video.avi')
+		# If duration did not set, extract the whole video, otherwise extract the video from 'args.start' to 'args.start + args.duration'
+		if args.duration == 0:
+			command = ("ffmpeg -y -i %s -qscale:v 2 -threads %d -async 1 -r 25 %s -loglevel panic" % \
+				(args.videoPath, args.nDataLoaderThread, args.videoFilePath))
+		else:
+			command = ("ffmpeg -y -i %s -qscale:v 2 -threads %d -ss %.3f -to %.3f -async 1 -r 25 %s -loglevel panic" % \
+				(args.videoPath, args.nDataLoaderThread, args.start, args.start + args.duration, args.videoFilePath))
+		subprocess.call(command, shell=True, stdout=None)
+		sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S") + " Extract the video and save in %s \r\n" %(args.videoFilePath))
+		
+		# Extract audio
+		args.audioFilePath = os.path.join(args.pyaviPath, 'audio.wav')
+		command = ("ffmpeg -y -i %s -qscale:a 0 -ac 1 -vn -threads %d -ar 16000 %s -loglevel panic" % \
+			(args.videoFilePath, args.nDataLoaderThread, args.audioFilePath))
+		subprocess.call(command, shell=True, stdout=None)
+		sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S") + " Extract the audio and save in %s \r\n" %(args.audioFilePath))
 
-	# Scene detection for the video frames
-	scene = scene_detect(args)
-	sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S") + " Scene detection and save in %s \r\n" %(args.pyworkPath))	
+		# Extract the video frames
+		command = ("ffmpeg -y -i %s -qscale:v 2 -threads %d -f image2 %s -loglevel panic" % \
+			(args.videoFilePath, args.nDataLoaderThread, os.path.join(args.pyframesPath, '%06d.jpg'))) 
+		subprocess.call(command, shell=True, stdout=None)
+		sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S") + " Extract the frames and save in %s \r\n" %(args.pyframesPath))
 
-	# Face detection for the video frames
-	faces = inference_video(args)
-	sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S") + " Face detection and save in %s \r\n" %(args.pyworkPath))
+		# Scene detection for the video frames
+		scene = scene_detect(args)
+		sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S") + " Scene detection and save in %s \r\n" %(args.pyworkPath))	
 
-	# Face tracking
-	allTracks, vidTracks = [], []
-	for shot in scene:
-		if shot[1].frame_num - shot[0].frame_num >= args.minTrack: # Discard the shot frames less than minTrack frames
-			allTracks.extend(track_shot(args, faces[shot[0].frame_num:shot[1].frame_num])) # 'frames' to present this tracks' timestep, 'bbox' presents the location of the faces
-	sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S") + " Face track and detected %d tracks \r\n" %len(allTracks))
+		# Face detection for the video frames
+		faces = inference_video(args)
+		sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S") + " Face detection and save in %s \r\n" %(args.pyworkPath))
 
-	# Face clips cropping
-	for ii, track in tqdm.tqdm(enumerate(allTracks), total = len(allTracks)):
-		vidTracks.append(crop_video(args, track, os.path.join(args.pycropPath, '%05d'%ii)))
-	savePath = os.path.join(args.pyworkPath, 'tracks.pckl')
-	with open(savePath, 'wb') as fil:
-		pickle.dump(vidTracks, fil)
-	sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S") + " Face Crop and saved in %s tracks \r\n" %args.pycropPath)
-	fil = open(savePath, 'rb')
-	vidTracks = pickle.load(fil)
+		# Face tracking
+		allTracks, vidTracks = [], []
+		for shot in scene:
+			if shot[1].frame_num - shot[0].frame_num >= args.minTrack: # Discard the shot frames less than minTrack frames
+				allTracks.extend(track_shot(args, faces[shot[0].frame_num:shot[1].frame_num])) # 'frames' to present this tracks' timestep, 'bbox' presents the location of the faces
+		sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S") + " Face track and detected %d tracks \r\n" %len(allTracks))
+
+		# Face clips cropping
+		for ii, track in tqdm.tqdm(enumerate(allTracks), total = len(allTracks)):
+			vidTracks.append(crop_video(args, track, os.path.join(args.pycropPath, '%05d'%ii)))
+		savePath = os.path.join(args.pyworkPath, 'tracks.pckl')
+		with open(savePath, 'wb') as fil:
+			pickle.dump(vidTracks, fil)
+		sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S") + " Face Crop and saved in %s tracks \r\n" %args.pycropPath)
+		fil = open(savePath, 'rb')
+		vidTracks = pickle.load(fil)
+
+	if args.generateTemplate:
+		generate_label_template(vidTracks, args)
+		sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S") + " Label templates generated! You can now edit them and run with --evalCustom.\r\n")
+		quit()
 
 	# Active Speaker Detection
-	files = glob.glob("%s/*.avi"%args.pycropPath)
-	files.sort()
-	scores = evaluate_network(files, args)
-	savePath = os.path.join(args.pyworkPath, 'scores.pckl')
-	with open(savePath, 'wb') as fil:
-		pickle.dump(scores, fil)
-	sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S") + " Scores extracted and saved in %s \r\n" %args.pyworkPath)
+	scores_cache = os.path.join(args.pyworkPath, 'scores.pckl')
+	if os.path.exists(scores_cache):
+		sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S") + " Cached scores found! Skipping ASD evaluation...\r\n")
+		with open(scores_cache, 'rb') as fil:
+			scores = pickle.load(fil)
+	else:
+		files = glob.glob("%s/*.avi"%args.pycropPath)
+		files.sort()
+		scores = evaluate_network(files, args)
+		with open(scores_cache, 'wb') as fil:
+			pickle.dump(scores, fil)
+		sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S") + " Scores extracted and saved in %s \r\n" %args.pyworkPath)
 
 	if args.evalCol == True:
 		evaluate_col_ASD(vidTracks, scores, args) # The columnbia video is too big for visualization. You can still add the `visualization` funcition here if you want
+		quit()
+	elif args.evalCustom == True:
+		evaluate_custom_ASD(vidTracks, scores, args)
 		quit()
 	else:
 		# Visualization, save the result as the new video	

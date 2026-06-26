@@ -57,6 +57,10 @@ And you can get the following F1 result.
 
 
 ***
+### Evaluate on Custom Dataset
+We have added support for generating templates and evaluating on your own custom videos. For a detailed step-by-step guide, please refer to the [Custom Evaluation Guide](CUSTOM_EVAL_GUIDE.md).
+
+***
 ### An ASD Demo with pretrained Light-ASD model
 You can put the raw video (`.mp4` and `.avi` are both fine) into the `demo` folder, such as `0001.mp4`. 
 ```
